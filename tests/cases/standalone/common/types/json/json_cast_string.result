@@ -1,0 +1,32 @@
+CREATE TABLE json_cast_string (ts TIMESTAMP TIME INDEX, j JSON, b BINARY);
+
+Affected Rows: 0
+
+INSERT INTO json_cast_string VALUES
+    (1, parse_json('[{"name":"probe"}]'), X'6869'),
+    (2, parse_json('{"k":7}'), parse_json('{"k":7}')),
+    (3, parse_json('[]'), NULL),
+    (4, NULL, NULL);
+
+Affected Rows: 4
+
+-- Row 2 has identical bytes in both columns. Render the binary cast as hex
+-- so its embedded control characters are visible in the result.
+SELECT j::STRING AS json_text, j::STRING IS NULL AS is_null,
+       arrow_typeof(j::STRING) AS result_type,
+       encode(b::STRING, 'hex') AS binary_hex
+FROM json_cast_string ORDER BY ts;
+
++--------------------+---------+-------------+--------------------------------+
+| json_text          | is_null | result_type | binary_hex                     |
++--------------------+---------+-------------+--------------------------------+
+| [{"name":"probe"}] | false   | Utf8        | 6869                           |
+| {"k":7}            | false   | Utf8        | 4000000110000001200000026b5007 |
+| []                 | false   | Utf8        |                                |
+|                    | true    | Utf8        |                                |
++--------------------+---------+-------------+--------------------------------+
+
+DROP TABLE json_cast_string;
+
+Affected Rows: 0
+

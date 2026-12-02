@@ -12,19 +12,22 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#[cfg(test)]
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
-use arrow_schema::{DataType, TimeUnit};
+use arrow_schema::extension::ExtensionType;
+use arrow_schema::{DataType, Field, TimeUnit};
 use datafusion::common::config::ConfigOptions;
 use datafusion::common::tree_node::Transformed;
-use datafusion::common::{DFSchema, Result};
+use datafusion::common::{DFSchema, ExprSchema, Result};
 use datafusion::logical_expr::expr_rewriter::FunctionRewrite;
 use datafusion::scalar::ScalarValue;
 use datafusion_expr::expr::ScalarFunction;
-use datafusion_expr::{Cast, Expr};
+use datafusion_expr::{Cast, Expr, ScalarUDF};
+use datatypes::extension::json::{JsonExtensionType, is_json2_extension_type};
+use datatypes::schema::TYPE_KEY;
 
-use crate::scalars::json::JsonGetWithType;
+use crate::scalars::json::{JsonGetWithType, JsonToStringFunction};
+use crate::scalars::udf::create_udf;
 
 #[derive(Debug)]
 pub struct JsonGetRewriter;
@@ -37,15 +40,34 @@ impl FunctionRewrite for JsonGetRewriter {
     fn rewrite(
         &self,
         expr: Expr,
-        _schema: &DFSchema,
+        schema: &DFSchema,
         _config: &ConfigOptions,
     ) -> Result<Transformed<Expr>> {
         Ok(match expr {
+            Expr::Cast(mut cast)
+                if cast.field.data_type().is_string()
+                    && let Expr::Column(column) = cast.expr.as_ref()
+                    && let Ok(source) = schema.field_from_column(column)
+                    && is_jsonb_field(source) =>
+            {
+                static JSON_TO_STRING: LazyLock<ScalarUDF> =
+                    LazyLock::new(|| create_udf(Arc::new(JsonToStringFunction::default())));
+                // The UDF returns Utf8View. Keep the SQL cast's requested string type.
+                cast.expr = Box::new(JSON_TO_STRING.call(vec![*cast.expr]));
+                Transformed::yes(Expr::Cast(cast))
+            }
             Expr::Cast(cast) => inject_type_from_cast_expr(cast)?,
             Expr::ScalarFunction(cast) => inject_type_from_cast_func(cast)?,
             expr => Transformed::no(expr),
         })
     }
+}
+
+fn is_jsonb_field(field: &Field) -> bool {
+    field.data_type() == &DataType::Binary
+        && (field.extension_type_name() == Some(JsonExtensionType::NAME)
+            || field.metadata().get(TYPE_KEY).map(String::as_str) == Some("Json"))
+        && !is_json2_extension_type(field)
 }
 
 // Expr::Cast(
@@ -183,6 +205,29 @@ mod tests {
     use datafusion_expr::expr::ScalarFunction;
 
     use super::*;
+
+    #[test]
+    fn test_json_column_cast_respects_arrow_extension() {
+        use arrow_schema::Schema;
+        use datafusion_expr::col;
+        use datatypes::extension::json::Json2ExtensionType;
+
+        let schema = DFSchema::try_from(Schema::new(vec![
+            Field::new("j", DataType::Binary, true).with_extension_type(JsonExtensionType),
+            Field::new("j2", DataType::Binary, true)
+                .with_metadata([(TYPE_KEY.to_string(), "Json".to_string())].into())
+                .with_extension_type(Json2ExtensionType::default()),
+            Field::new("b", DataType::Binary, true),
+        ]))
+        .unwrap();
+        for (name, rewritten) in [("j", true), ("j2", false), ("b", false)] {
+            let cast = Expr::Cast(Cast::new(Box::new(col(name)), DataType::Utf8));
+            let result = JsonGetRewriter
+                .rewrite(cast, &schema, &ConfigOptions::new())
+                .unwrap();
+            assert_eq!(result.transformed, rewritten, "{name}");
+        }
+    }
 
     #[test]
     fn test_rewrite_regular_cast() {
