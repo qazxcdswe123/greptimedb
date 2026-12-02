@@ -44,19 +44,7 @@ impl FunctionRewrite for JsonGetRewriter {
         _config: &ConfigOptions,
     ) -> Result<Transformed<Expr>> {
         Ok(match expr {
-            Expr::Cast(mut cast)
-                if cast.field.data_type().is_string()
-                    && let Expr::Column(column) = cast.expr.as_ref()
-                    && let Ok(source) = schema.field_from_column(column)
-                    && is_jsonb_field(source) =>
-            {
-                static JSON_TO_STRING: LazyLock<ScalarUDF> =
-                    LazyLock::new(|| create_udf(Arc::new(JsonToStringFunction::default())));
-                // The UDF returns Utf8View. Keep the SQL cast's requested string type.
-                cast.expr = Box::new(JSON_TO_STRING.call(vec![*cast.expr]));
-                Transformed::yes(Expr::Cast(cast))
-            }
-            Expr::Cast(cast) => inject_type_from_cast_expr(cast)?,
+            Expr::Cast(cast) => rewrite_cast(cast, schema)?,
             Expr::ScalarFunction(cast) => inject_type_from_cast_func(cast)?,
             expr => Transformed::no(expr),
         })
@@ -70,21 +58,21 @@ fn is_jsonb_field(field: &Field) -> bool {
         && !is_json2_extension_type(field)
 }
 
-// Expr::Cast(
-//   Expr::ScalarFunction(
-//     json_get(column, path),
-//     <data_type>
-//   )
-// )
-// =>
-// Expr::ScalarFunction(
-//   json_get(column, path, <data_type>)
-// )
-fn inject_type_from_cast_expr(cast: Cast) -> Result<Transformed<Expr>> {
+fn rewrite_cast(cast: Cast, schema: &DFSchema) -> Result<Transformed<Expr>> {
     let Cast { expr, field } = cast;
-    let mut data_type = field.data_type().clone();
 
     let mut json_get = match *expr {
+        Expr::Column(column)
+            if field.data_type().is_string()
+                && let Ok(source) = schema.field_from_column(&column)
+                && is_jsonb_field(source) =>
+        {
+            static JSON_TO_STRING: LazyLock<ScalarUDF> =
+                LazyLock::new(|| create_udf(Arc::new(JsonToStringFunction::default())));
+            // The UDF returns Utf8View. Keep the SQL cast's requested string type.
+            let expr = Box::new(JSON_TO_STRING.call(vec![Expr::Column(column)]));
+            return Ok(Transformed::yes(Expr::Cast(Cast { expr, field })));
+        }
         Expr::ScalarFunction(f)
             if f.func.name().eq_ignore_ascii_case(JsonGetWithType::NAME) && f.args.len() == 2 =>
         {
@@ -98,6 +86,8 @@ fn inject_type_from_cast_expr(cast: Cast) -> Result<Transformed<Expr>> {
         }
     };
 
+    // Pass the cast target to json_get as its third argument.
+    let mut data_type = field.data_type().clone();
     if data_type.is_string() {
         data_type = DataType::Utf8View;
     }
