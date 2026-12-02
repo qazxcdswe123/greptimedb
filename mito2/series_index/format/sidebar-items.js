@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"fn":["field_id","invalid","validate_series_schema"],"struct":["SamplesBatch","SamplesReadRequest","SeriesReadRequest"],"trait":["FormatReader","FormatWriter","SamplesFormatReader"]};
